@@ -58,16 +58,31 @@ Provid an image from an array
 -----------------------------
 
 If you already have an image array, you can use :func:`from_array` to create a
-provider. The input array will be properly rescaled considering the ``scale``
-argument.
+provider. The input array will be properly rescaled considering the
+``original_scale`` argument.
 
 .. code-block::
 
     from acryo.pipe import from_array
     arr = np.zeros((10, 10, 10))
     aligned = loader.align(
-        template=from_array(arr, scale=0.18)
+        template=from_array(arr, original_scale=0.18)
     )
+
+.. note::
+
+    Image providers do not apply a low-pass filter before rescaling. If the pixel size
+    of the template is much smaller than that of the tomogram, high-frequency signals of
+    the template will be aliased into noise. In this case, filter the template at its
+    original scale. Filtering it after rescaling does not remove the aliasing.
+
+    .. code-block:: python
+
+        from acryo.pipe import from_array, gaussian_filter
+
+        # A half of the pixel size of the tomogram (0.27 nm) is a good starting point.
+        filter_func = gaussian_filter(sigma=0.135).with_scale(0.108)
+        template = from_array(filter_func(arr), original_scale=0.108)
 
 
 Image Converter
@@ -154,10 +169,10 @@ Pipelines can be composed by ``@`` or :meth:`compose`.
 
     # `converter * provider` is a provider
     # Functions will be called in "reading image -> filtering" order
-    composed = gaussian_filter(2.0) @ from_file("path/to/template.mrc")
+    composed = gaussian_filter(sigma=2.0) @ from_file("path/to/template.mrc")
     composed(0.27)  # -> numpy.ndarray
 
     # `converter * converter` is a converter
     # Functions will be called in "soft Otsu -> filtering" order
-    composed = gaussian_filter(2.0) @ soft_otsu(sigma=2.0, radius=1.0)
-    composed(np.zeros((4, 4, 4)))  # -> numpy.ndarray
+    composed = gaussian_filter(sigma=2.0) @ soft_otsu(sigma=2.0, radius=1.0)
+    composed(np.zeros((4, 4, 4)), 0.27)  # -> numpy.ndarray

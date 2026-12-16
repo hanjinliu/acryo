@@ -131,6 +131,41 @@ def test_landscape_float_max_shift(shift, max_shift: float):
     assert_allclose((np.array(maxima) - center) / upsample, shift)
 
 
+def _two_blobs(shape, shift):
+    zz, yy, xx = np.indices(shape)
+    c = np.array(shape) / 2 + np.array(shift)
+    img = np.exp(-((zz - c[0]) ** 2 + (yy - c[1]) ** 2 + (xx - c[2]) ** 2) / 12)
+    img += 0.5 * np.exp(
+        -((zz - c[0] + 5) ** 2 + (yy - c[1] - 6) ** 2 + (xx - c[2] + 4) ** 2) / 6
+    )
+    return img.astype(np.float32)
+
+
+@pytest.mark.parametrize(
+    "shift, max_shifts, expected",
+    [
+        ((1.7, -1.7, 0.3), (2, 2, 2), (1.7, -1.7, 0.3)),
+        ((-1.7, 1.7, -0.3), (2, 2, 2), (-1.7, 1.7, -0.3)),
+        ((1.75, -1.25, 0.0), (1.8, 1.3, 1.0), (1.75, -1.25, 0.0)),
+        ((-1.75, 1.25, 0.0), (1.8, 1.3, 1.0), (-1.75, 1.25, 0.0)),
+        ((2.6, -2.6, 0.0), (2, 2, 2), (2.0, -2.0, 0.0)),
+    ],
+)
+def test_subpixel_pcc_at_max_shifts(shift, max_shifts, expected):
+    # sub-pixel shifts must be correct and within max_shifts on both sides
+    from acryo.backend import NUMPY_BACKEND
+    from acryo.backend._pcc import subpixel_pcc
+
+    shape = (32, 33, 34)
+    ref = _two_blobs(shape, (0, 0, 0))
+    img = _two_blobs(shape, shift)
+    out, _ = subpixel_pcc(
+        np.fft.fftn(img), np.fft.fftn(ref), 20, max_shifts, NUMPY_BACKEND
+    )
+    assert_allclose(out, expected, atol=0.051)
+    assert all(np.abs(out) <= np.asarray(max_shifts) + 1e-4)
+
+
 def test_with_params():
     model = ZNCCAlignment.with_params(
         rotations=((15, 15), (15, 15), (15, 15)), cutoff=0.4

@@ -18,7 +18,8 @@ def center_by_mass(
     img: NDArray[np.float32], scale: nm, *, order: int = 3
 ) -> NDArray[np.float32]:
     """Centering an image by its center of mass."""
-    shift = np.array(ndi.center_of_mass(img)) - np.array(img.shape) / 2
+    center = (np.array(img.shape) - 1) / 2
+    shift = np.array(ndi.center_of_mass(img)) - center
     return ndi_shift(img, -shift, order=order, prefilter=order > 1, mode="nearest")
 
 
@@ -52,4 +53,6 @@ def shift(
 ) -> NDArray[np.float32]:
     """Shift the image by nm."""
     shift_px = np.asarray(shift) / scale
-    return ndi_shift(img, shift_px, order=1, prefilter=order > 1, mode=mode, cval=cval)
+    return ndi_shift(
+        img, shift_px, order=order, prefilter=order > 1, mode=mode, cval=cval
+    )

@@ -7,7 +7,7 @@ import numpy as np
 from numpy.typing import NDArray
 from acryo.pipe._curry import provider_function
 from acryo._reader import REG
-from acryo._typed_scipy import zoom
+from acryo._typed_scipy import affine_transform
 from acryo._types import nm
 
 if TYPE_CHECKING:
@@ -26,7 +26,8 @@ def from_file(
     An image provider function with rescaling.
 
     This function will provide a subtomogram loader with a resized image from a file.
-    Will be used for the template images or the mask images.
+    Will be used for the template images or the mask images. Note that the image is not
+    low-pass filtered before being shrunk.
 
     >>> loader.align(
     ...     template=from_file("path/to/template.mrc"),
@@ -52,7 +53,7 @@ def from_file(
     ratio = original_scale / scale
     if abs(ratio - 1) < tol:
         return img
-    return zoom(img, ratio, order=3, prefilter=True, mode="reflect")
+    return _rescale(img, ratio)
 
 
 @provider_function
@@ -116,15 +117,13 @@ def from_gaussian(
         Shift of the Gaussian particle from the center in nm.
     """
     sigma_px = _as_3_array(sigma) / scale
-    shape_subpix = _as_3_array(shape) / scale
-    center_subpix = shape_subpix + np.array(shift) / scale
-    shape_px = tuple(np.round(shape_subpix).astype(np.int32))
+    shape_px = tuple(np.round(_as_3_array(shape) / scale).astype(np.int32))
+    center_px = (np.array(shape_px) - 1) / 2 + np.array(shift) / scale
 
     crds = np.indices(shape_px, dtype=np.float32)
 
     return np.exp(
-        -0.5
-        * sum((xx - c) / sg for xx, c, sg in zip(crds, center_subpix, sigma_px)) ** 2
+        -0.5 * sum(((xx - c) / sg) ** 2 for xx, c, sg in zip(crds, center_px, sigma_px))
     )
 
 
@@ -139,7 +138,8 @@ def from_array(
     An image provider function using existing image array.
 
     This function will provide a subtomogram loader with a resized image from an array.
-    Will be used for the template images or the mask images.
+    Will be used for the template images or the mask images. Note that the image is not
+    low-pass filtered before being shrunk.
 
     >>> loader.align(
     ...     template=from_array(img, original_scale=0.28),
@@ -164,7 +164,7 @@ def from_array(
     ratio = original_scale / scale
     if abs(ratio - 1) < tol:
         return img
-    out = zoom(img, ratio, order=3, prefilter=True, mode="reflect")
+    out = _rescale(img, ratio)
     if not out.dtype == np.float32:
         out = out.astype(np.float32)
     return out
@@ -259,6 +259,24 @@ def from_pdb(
     if rotation is not None:
         pos = rotation.apply(pos)
     return from_atoms(pos)(scale)
+
+
+def _rescale(img: NDArray[np.float32], ratio: float) -> NDArray[np.float32]:
+    """Rescale an image by exactly ``ratio`` around its center.
+
+    ``scipy.ndimage.zoom`` is not suitable here. It fits the image to the output array,
+    whose shape is rounded to integers, so that the image is not magnified by ``ratio``.
+    """
+    shape = tuple(int(round(s * ratio)) for s in img.shape)
+    if 0 in shape:
+        return np.empty(shape, dtype=img.dtype)
+    center_in = (np.array(img.shape) - 1) / 2
+    center_out = (np.array(shape) - 1) / 2
+    matrix = np.diag([1 / ratio] * img.ndim + [1.0])
+    matrix[:-1, -1] = center_in - center_out / ratio
+    return affine_transform(
+        img, matrix, output_shape=shape, order=3, prefilter=True, mode="reflect"
+    )
 
 
 def _as_3_array(x) -> NDArray[np.floating]:
