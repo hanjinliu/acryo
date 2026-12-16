@@ -1,5 +1,8 @@
 import numpy as np
-from acryo import pipe
+from numpy.testing import assert_allclose
+import pytest
+from acryo import pipe, _utils
+from acryo.backend import Backend
 import tempfile
 from pathlib import Path
 
@@ -60,6 +63,77 @@ def test_readers():
         )(0.7)
         pipe.from_atoms(np.array([[0, 0, 1], [1, 0, 0]]))(0.4)
         pipe.from_gaussian((9, 9, 9))(0.5)
+
+
+def _gaussian_blob(
+    shape, scale, sigma=(0.8, 0.8, 0.8), shift=(-0.9, 0.3, 1.2)
+) -> np.ndarray:
+    """A Gaussian blob, which can be sampled exactly at any scale."""
+    profiles = []
+    for size, sg, c in zip(shape, sigma, shift):
+        x = (np.arange(size) - (size - 1) / 2) * scale
+        profiles.append(np.exp(-0.5 * ((x - c) / sg) ** 2))
+    return np.einsum("i,j,k->ijk", *profiles).astype(np.float32)
+
+
+@pytest.mark.parametrize(
+    "size, original_scale, scale, size_out",
+    [
+        (80, 0.1, 0.5, 16),  # shrink
+        (83, 0.1, 0.5, 17),  # shrink, output size is rounded up
+        (87, 0.1, 0.5, 17),  # shrink, output size is rounded down
+        (24, 0.4, 0.25, 38),  # enlarge, output size is rounded down
+    ],
+)
+def test_rescaled_image_has_correct_size(size, original_scale, scale, size_out):
+    import mrcfile
+
+    img = _gaussian_blob((size,) * 3, original_scale)
+    expected = _gaussian_blob((size_out,) * 3, scale)
+
+    out = pipe.from_array(img, original_scale=original_scale)(scale)
+    assert out.dtype == np.float32
+    assert_allclose(out, expected, atol=2e-3)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "test.mrc"
+        with mrcfile.new(path, img) as mrc:
+            mrc.voxel_size = original_scale * 10
+        assert_allclose(pipe.from_file(path)(scale), expected, atol=2e-3)
+
+
+def test_from_gaussian():
+    out = pipe.from_gaussian((9, 9, 9), sigma=1.0)(0.5)
+    expected = _gaussian_blob((18, 18, 18), 0.5, sigma=(1, 1, 1), shift=(0, 0, 0))
+    assert_allclose(out, expected, atol=1e-6)
+
+    # anisotropic, off-center and the size in pixel is rounded
+    sigma = (0.8, 1.2, 1.6)
+    shift = (0.5, -1.0, 0.25)
+    out = pipe.from_gaussian((6, 7.5, 9.2), sigma=sigma, shift=shift)(0.5)
+    expected = _gaussian_blob((12, 15, 18), 0.5, sigma=sigma, shift=shift)
+    assert_allclose(out, expected, atol=1e-6)
+
+
+@pytest.mark.parametrize("shape", [(8, 8, 8), (9, 9, 9), (8, 10, 9), (9, 7, 8)])
+def test_filters_keep_shape(shape):
+    img = np.random.default_rng(0).normal(size=shape).astype(np.float32)
+
+    low = np.fft.ifftn(_utils.lowpass_filter_ft(img, 0.2)).real
+    assert_allclose(pipe.lowpass_filter(0.2)(img, 0.5), low, atol=1e-5)
+    high = np.fft.ifftn(_utils.highpass_filter_ft(img, 0.2)).real
+    assert_allclose(pipe.highpass_filter(0.2)(img, 0.5), high, atol=1e-5)
+
+    backend = Backend()
+    out = backend.asnumpy(backend.lowpass_filter(img, 0.2))
+    assert_allclose(out, low, atol=1e-5)
+
+
+@pytest.mark.parametrize("size", [20, 21])
+def test_center_by_mass(size):
+    img = _gaussian_blob((size,) * 3, 0.5, shift=(-0.9, 0.3, 1.2))
+    expected = _gaussian_blob((size,) * 3, 0.5, shift=(0, 0, 0))
+    assert_allclose(pipe.center_by_mass()(img, 0.5), expected, atol=5e-3)
 
 
 def test_converters():

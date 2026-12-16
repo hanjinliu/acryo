@@ -44,7 +44,7 @@ def lowpass_filter(
         real=True,
         backend=backend,
     )
-    out = backend.irfftn(weight * backend.rfftn(img))
+    out = backend.irfftn(weight * backend.rfftn(img), s=img.shape)
     return out.real
 
 
@@ -96,9 +96,9 @@ def nd_butterworth_weight(
 ) -> AnyArray[np.complex64]:
     ranges = []
     for d in shape:
-        axis = backend.arange(
-            -(d - 1) // 2, (d - 1) // 2 + 1, dtype=np.float32
-        ) / (d * cutoff)
+        axis = backend.arange(-(d - 1) // 2, (d - 1) // 2 + 1, dtype=np.float32) / (
+            d * cutoff
+        )
         ranges.append(backend.ifftshift(axis**2))
     if real:
         limit = shape[-1] // 2 + 1
