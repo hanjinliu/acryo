@@ -51,7 +51,8 @@ def subpixel_pcc(
     # Initial shift estimate in upsampled grid
     shifts = np.trunc(shifts * upsample_factor) / upsample_factor
     if upsample_factor > 1:
-        upsampled_region_size = math.ceil(upsample_factor * 1.5)
+        # +/-1 pixel around the integer peak, so that the peak can reach max_shifts
+        upsampled_region_size = 2 * upsample_factor + 1
         # Center of output array at dftshift + 1
         dftshift = float(np.trunc(upsampled_region_size / 2.0))
         # Matrix multiply DFT around the current shift estimate
@@ -67,20 +68,22 @@ def subpixel_pcc(
             )
         )
 
-        _lshift = (shifts + _max_shifts) * upsample_factor
-        _rshift = (_max_shifts - shifts) * upsample_factor
-        power = crop_by_max_shifts(
-            power, _lshift.astype(np.int32), _rshift.astype(np.int32), backend
-        )
+        # The upsampled region is not in the FFT layout (its center is at `dftshift`),
+        # so mask the positions outside max_shifts instead of cropping.
+        offsets = (np.arange(upsampled_region_size) - dftshift) / upsample_factor
+        for ax, (s, m) in enumerate(zip(shifts, _max_shifts)):
+            outside = np.abs(s + offsets) > m + 1e-6
+            if outside.any():
+                index: list[slice | AnyArray] = [slice(None)] * power.ndim
+                index[ax] = backend.asarray(outside)
+                power[tuple(index)] = -1
 
-        maxima = (
-            backend.asnumpy(
-                backend.unravel_index(backend.argmax(power), power.shape)
-            ).astype(np.float32)
-            - dftshift
+        argmax = backend.asnumpy(
+            backend.unravel_index(backend.argmax(power), power.shape)
         )
+        pcc = math.sqrt(backend.asnumpy(power[tuple(int(i) for i in argmax)]))
+        maxima = argmax.astype(np.float32) - dftshift
         shifts = shifts + maxima / upsample_factor
-        pcc = math.sqrt(backend.asnumpy(power[tuple(int(round(m)) for m in maxima)]))
     else:
         pcc = math.sqrt(backend.asnumpy(power[tuple(maxima)]))
     return shifts, pcc
