@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import math
 import threading
+from typing import Sequence
 
 import numpy as np
 from numpy.typing import NDArray
@@ -14,6 +15,7 @@ from acryo.projection._insertion import (
     slice_stretch,
 )
 from acryo.projection._patch import centered_patches_rfft
+from acryo.projection._preprocess import TiltImageFilter, _is_position_dependent
 
 
 class DirectFourierReconstructor:
@@ -45,6 +47,13 @@ class DirectFourierReconstructor:
         Size of the 3D DFT relative to the cube. Larger padding reduces the artifacts
         of interpolation and the aliasing of the densities outside the cube, but is
         slower.
+    filters : sequence of TiltImageFilter, optional
+        Fourier filters multiplied to the patches of each tilt image before the
+        insertion, such as the weights of the tilt images that depend on the frequency.
+        They are called with the frequencies in the inverse of the unit of
+        ``input_spacing``. Because the slices are averaged where they overlap (not
+        divided by the sum of the filters), the filters also change the amplitude of
+        the cubes. Position-dependent filters are not supported.
     """
 
     def __init__(
@@ -55,6 +64,7 @@ class DirectFourierReconstructor:
         output_spacing: float,
         sidelength: int,
         padding: float = 2.0,
+        filters: Sequence[TiltImageFilter] = (),
     ):
         if len(images) != len(rotations):
             raise ValueError(
@@ -79,6 +89,10 @@ class DirectFourierReconstructor:
         stretch = float(np.exp(np.log(slice_stretch(self._rotations)).mean()))
         self.patch_size = math.ceil(padded * ratio * stretch)
         self.local_insertion = LocalSliceInsertion(self.patch_size, padded, scale=ratio)
+        # (T, ny, nx // 2 + 1) values multiplied to the rfft of the patches
+        self._filter_values = _evaluate_filters(
+            filters, len(images), self.patch_size, input_spacing
+        )
         # The precomputed insertion is created when it is first needed, because it is
         # not used if the matrices of each cube are given.
         self._insertion: CentralSliceInsertion | None = None
@@ -104,7 +118,10 @@ class DirectFourierReconstructor:
         with self._lock:
             insertions = [a.insertion for a in self._anchors.values()]
             insertions.append(self._insertion)
-        return sum(ins.nbytes for ins in insertions if ins is not None)
+        nbytes = sum(ins.nbytes for ins in insertions if ins is not None)
+        if self._filter_values is not None:
+            nbytes += self._filter_values.nbytes
+        return nbytes
 
     def __call__(
         self,
@@ -133,6 +150,8 @@ class DirectFourierReconstructor:
             The reconstructed cubes.
         """
         slices = centered_patches_rfft(self.images, positions, self.patch_size)
+        if self._filter_values is not None:
+            slices *= self._filter_values
         if rotations is None:
             return self.insertion.reconstruct(slices, output_shape=self.sidelength)
         rotations = np.asarray(rotations, dtype=np.float64)
@@ -187,6 +206,26 @@ class DirectFourierReconstructor:
             self._anchors.move_to_end(found)
             anchor = self._anchors[found]
         return anchor.get(self._create_insertion)
+
+
+def _evaluate_filters(
+    filters: Sequence[TiltImageFilter], ntilts: int, patch_size: int, spacing: float
+) -> NDArray[np.float32] | None:
+    """Product of the filters for the rfft of the patches, or None if no filters."""
+    if len(filters) == 0:
+        return None
+    if any(_is_position_dependent(filt) for filt in filters):
+        raise ValueError(
+            "Position-dependent filters cannot be applied in the reconstruction. Use "
+            "them in the preprocessing of the tilt images."
+        )
+    freq_y = sfft.fftfreq(patch_size, spacing).astype(np.float32)[:, np.newaxis]
+    freq_x = sfft.rfftfreq(patch_size, spacing).astype(np.float32)[np.newaxis, :]
+    out = np.ones((ntilts, freq_y.size, freq_x.size), dtype=np.float32)
+    for t in range(ntilts):
+        for filt in filters:
+            out[t] *= np.asarray(filt(freq_y, freq_x, t), dtype=np.float32)
+    return out
 
 
 # Maximum number of the shared insertions of a reconstructor. Each one is as large as

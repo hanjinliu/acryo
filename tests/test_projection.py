@@ -130,6 +130,61 @@ def test_padding(padding):
     assert np.unravel_index(np.argmax(cube), cube.shape) == (5, 5, 5)
 
 
+@pytest.mark.parametrize("input_spacing", [1.0, 0.5])
+def test_reconstruct_with_filters(input_spacing):
+    # the Gaussian is blurred by the filter
+    sigma = 2.0
+    bfactor = 8 * np.pi**2 * (1.5 * input_spacing) ** 2  # blurring by 1.5 pixels
+    center = np.array([2.3, -1.7, 3.1])
+    positions = _projected_positions(np.zeros(3))
+    images = _gaussian_tilt_images(center, sigma, 1.0)
+    indices = []
+
+    def _filter(freq_y, freq_x, index):
+        indices.append(index)
+        return np.exp(-bfactor * (freq_y**2 + freq_x**2) / 4)
+
+    args = (ROTATIONS, input_spacing, input_spacing, 24)
+    reconstructor = DirectFourierReconstructor(images, *args, filters=[_filter])
+    cube = reconstructor(positions)
+    assert cube.dtype == np.float32
+    sigma_out = np.hypot(sigma, 1.5)
+    coords = np.moveaxis(np.indices(cube.shape), 0, -1) - 12
+    r2 = np.sum((coords - center) ** 2, axis=-1)
+    expected = (sigma / sigma_out) ** 3 * np.exp(-r2 / (2 * sigma_out**2))
+    assert_allclose(cube, expected, atol=0.02)
+    # the filter is evaluated once for each tilt
+    reconstructor(positions)
+    assert indices == list(range(len(images)))
+    # the same filter is applied if the matrices are given for each cube
+    assert_allclose(reconstructor(positions, ROTATIONS), cube, atol=1e-4)
+
+
+def test_filters_of_each_tilt():
+    images = _gaussian_tilt_images(np.array([1.0, 2.0, -1.0]), 2.0, 1.0)
+    factors = np.linspace(0.1, 2.0, len(images), dtype=np.float32)
+    positions = _projected_positions(np.zeros(3))
+    args = (ROTATIONS, 1.0, 1.0, 12)
+    scaled = images * factors[:, np.newaxis, np.newaxis]
+    expected = DirectFourierReconstructor(scaled, *args)(positions)
+    # the filters are multiplied, and scalars are allowed
+    filters = [lambda fy, fx, i: factors[i] / 2, lambda fy, fx, i: 2.0]
+    reconstructor = DirectFourierReconstructor(images, *args, filters=filters)
+    assert_allclose(reconstructor(positions), expected, atol=1e-5)
+    plain = DirectFourierReconstructor(images, *args)
+    assert reconstructor.nbytes > plain.nbytes == 0
+
+
+def test_position_dependent_filters_are_not_supported():
+    def _filter(freq_y, freq_x, index, position):
+        return 1.0
+
+    _filter.position_dependent = True
+    images = np.zeros((len(ROTATIONS), 8, 8), dtype=np.float32)
+    with pytest.raises(ValueError, match="Position-dependent"):
+        DirectFourierReconstructor(images, ROTATIONS, 1.0, 1.0, 4, filters=[_filter])
+
+
 def test_reconstruct_batch():
     images = _gaussian_tilt_images(np.zeros(3), 2.0, 1.0)
     reconstructor = DirectFourierReconstructor(images, ROTATIONS, 1.0, 1.0, 12)

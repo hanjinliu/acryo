@@ -12,6 +12,7 @@ from numpy.typing import DTypeLike, NDArray
 
 from acryo._types import nm
 from acryo.projection._io import VolumeWriter
+from acryo.projection._preprocess import TiltImageFilter
 from acryo.projection._reconstruct import DirectFourierReconstructor
 from acryo.projection._tilt_series import TiltSeries
 
@@ -29,6 +30,7 @@ def reconstruct_tomogram(
     overwrite: bool = False,
     num_workers: int | None = None,
     dtype: DTypeLike = np.float16,
+    filters: Sequence[TiltImageFilter] = (),
 ) -> NDArray[np.floating]:
     """Reconstruct a tomogram from tilt images by direct Fourier inversion.
 
@@ -73,6 +75,9 @@ def reconstruct_tomogram(
         Data type of the tomogram. float16 is half the size of float32. If
         ``save_path`` is given, the MRC file is of mode 12 (float16) or mode 2
         (float32). The patches are always reconstructed in float32.
+    filters : sequence of TiltImageFilter, optional
+        Fourier filters applied to the tilt images in the reconstruction (see
+        :class:`DirectFourierReconstructor`).
 
     Returns
     -------
@@ -111,6 +116,7 @@ def reconstruct_tomogram(
         output_spacing=scale,
         sidelength=length,
         padding=padding,
+        filters=filters,
     )
     window = _cosine_taper(patch_size, blend_margin)
     window_3d = (

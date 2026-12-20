@@ -493,6 +493,24 @@ selected tilts.
     angles = loader.tilt_series.tilt_angles
     loader = loader.exclude_tilts(np.flatnonzero(np.abs(angles) > 50))
 
+Filters that weight the tilt images differently, such as dose weighting, can be applied in
+the reconstruction by :meth:`BackProjectionLoader.with_reconstruction_filters`. The filters
+are the same functions ``filter(freq_y, freq_x, index)`` as those of the preprocessor, but
+are multiplied to the small patches of the preprocessed tilt images, from which each
+subtomogram is reconstructed. The preprocessed images are shared with the original loader,
+and the weights are not cancelled by the normalization of the tilt images. Filters that
+depend on the position are not supported here, and :meth:`refine_tilt_series`,
+:meth:`align_tilt_series` and :meth:`score_on_tilt` do not use the filters.
+
+.. code-block:: python
+
+    bfactors = ...  # B-factor (nm^2) of each tilt
+
+    def weight(freq_y, freq_x, index):
+        return np.exp(-bfactors[index] * (freq_y**2 + freq_x**2) / 4)
+
+    weighted = loader.with_reconstruction_filters(weight)
+
 The 3D Fourier transform of each cube is padded by the factor ``padding`` (2 by default).
 Densities outside the padded cube, such as neighboring molecules, are partly aliased into the
 cube. If the molecules are densely packed, a larger ``padding`` (such as 3) gives subtomograms

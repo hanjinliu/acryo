@@ -42,12 +42,14 @@ from acryo.molecules import Molecules
 from acryo.ctf import CTFCorrection, PatchCTFCorrection
 from acryo.projection import (
     DirectFourierReconstructor,
+    TiltImageFilter,
     TiltImagePreprocessor,
     TiltSeries,
     fourier_bin,
     reconstruct_tomogram,
 )
 from acryo.projection._io import TiltImageSource
+from acryo.projection._preprocess import _is_position_dependent, _select_filter_tilts
 from acryo.tilt import TiltSeriesModel, single_axis
 
 if TYPE_CHECKING:
@@ -209,8 +211,9 @@ class BackProjectionLoader(LoaderBase):
         self._tomo_hand = int(tomo_hand)
         self._padding = float(padding)
         self._binsize = float(binsize)
-        # ID of the padding and the tilt series, which are never changed for the same ID
-        # (shared only by `replace`), so the reconstructors are cached by the ID.
+        # ID of the padding, the tilt series and the filters of the reconstruction, which
+        # are never changed for the same ID (shared only by `replace`), so the
+        # reconstructors are cached by the ID.
         self._id = uuid.uuid4()
         super().__init__(
             order=order,
@@ -235,6 +238,11 @@ class BackProjectionLoader(LoaderBase):
     def preprocessor(self) -> TiltImagePreprocessor | None:
         """Return the preprocessor of the tilt images, including the CTF correction."""
         return self._images.effective_preprocessor()
+
+    @property
+    def reconstruction_filters(self) -> tuple[TiltImageFilter, ...]:
+        """Return the filters applied to the tilt images in the reconstruction."""
+        return self._images.filters
 
     @property
     def molecules(self) -> Molecules:
@@ -285,8 +293,9 @@ class BackProjectionLoader(LoaderBase):
         preprocessed tilt images (of each binning factor) and the reconstructors are
         cached, and reused by this loader and the loaders created from it, such as the
         results of :meth:`replace`, :meth:`binning`, :meth:`align`,
-        :meth:`with_tilt_series`, :meth:`refine_tilt_series`,
-        :meth:`align_tilt_series` and :meth:`exclude_tilts`. The cache is released when the outermost context exits.
+        :meth:`with_tilt_series`, :meth:`with_reconstruction_filters`,
+        :meth:`refine_tilt_series`, :meth:`align_tilt_series` and
+        :meth:`exclude_tilts`. The cache is released when the outermost context exits.
         Lazy arrays created in the context can still be computed after that.
 
         Examples
@@ -374,11 +383,48 @@ class BackProjectionLoader(LoaderBase):
         if _same_tilt_images(self.tilt_series, tilt_series):
             images = self._images.with_tilt_series(tilt_series)
         else:
-            images = _TiltSeriesImages(tilt_series, self._images.preprocessor)
+            images = _TiltSeriesImages(
+                tilt_series, self._images.preprocessor, filters=self._images.filters
+            )
         out = self._with_images(images)
         if self._default_tilt_model:
             out._tilt_model = _default_tilt_model(tilt_series, self.tomo_hand)
         return out
+
+    def with_reconstruction_filters(self, *filters: TiltImageFilter) -> Self:
+        """Return a new instance with additional filters for the reconstruction.
+
+        Unlike the filters of the preprocessor, the filters are multiplied to the
+        Fourier transforms of the small patches of the preprocessed tilt images, from
+        which each subtomogram is reconstructed. Therefore, the preprocessed images and
+        their cache (see :meth:`cache_tilt_images`) are shared with this loader, and
+        the values of the filters are not changed by the normalization of the tilt
+        images in preprocessing. Filters that weight the tilt images differently, such
+        as dose weighting, should be applied here.
+
+        The filters are applied to the subtomograms and to the result of
+        :meth:`reconstruct_tomogram`. They are not applied to the methods that compare
+        the tilt images directly with the projections of templates, that is,
+        :meth:`refine_tilt_series`, :meth:`align_tilt_series` and
+        :meth:`score_on_tilt`.
+
+        Parameters
+        ----------
+        *filters : TiltImageFilter
+            Functions ``filter(freq_y, freq_x, index)`` that return the values
+            multiplied to the Fourier transform of the ``index``-th tilt image, where
+            the frequencies are in 1/nm (see
+            :class:`acryo.projection.TiltImageFilter`). Position-dependent filters are
+            not supported.
+
+        Examples
+        --------
+        >>> def weight(freq_y, freq_x, index):  # weaker at high tilt angles
+        ...     bfactor = 0.02 * loader.tilt_series.tilt_angles[index] ** 2
+        ...     return np.exp(-bfactor * (freq_y**2 + freq_x**2) / 4)
+        >>> weighted = loader.with_reconstruction_filters(weight)
+        """
+        return self._with_images(self._images.with_filters(*filters))
 
     def exclude_tilts(self, indices: SupportsIndex | Iterable[SupportsIndex]) -> Self:
         """Return a new instance without the given tilts.
@@ -721,6 +767,7 @@ class BackProjectionLoader(LoaderBase):
             overwrite=overwrite,
             num_workers=num_workers,
             dtype=dtype,
+            filters=self._images.filters,
         )
 
     def refine_tilt_series(
@@ -1231,6 +1278,7 @@ class _TiltSeriesImages:
         preprocessor: TiltImagePreprocessor | None,
         cache: _ImageCache | None = None,
         selection: NDArray[np.intp] | None = None,
+        filters: tuple[TiltImageFilter, ...] = (),
     ):
         self.tilt_series = tilt_series
         self.preprocessor = preprocessor
@@ -1238,6 +1286,8 @@ class _TiltSeriesImages:
         # Indices of the tilts in the images that created the cache, if some tilts are
         # excluded. The images are cropped from the cached images of all the tilts.
         self.selection = selection
+        # Filters applied in the reconstruction. They do not change the images.
+        self.filters = filters
 
     def _cache_key(self, binsize: int) -> tuple[int, bytes | None]:
         sel = self.selection
@@ -1309,7 +1359,7 @@ class _TiltSeriesImages:
         """Get the reconstructor of cubes from the tilt images binned by binsize.
 
         The reconstructor is cached by ``loader_id`` instead of ``padding`` and the
-        tilt series of these images, which are fixed for the ID.
+        tilt series and the filters of these images, which are fixed for the ID.
         """
         key = (loader_id, binsize, round(output_scale, 8), sidelength)
         cache = self.cache
@@ -1324,6 +1374,7 @@ class _TiltSeriesImages:
                 output_spacing=output_scale,
                 sidelength=sidelength,
                 padding=padding,
+                filters=self.filters,
             )
             if cache.enabled:
                 cache.add_reconstructor(key, out)
@@ -1332,7 +1383,26 @@ class _TiltSeriesImages:
     def with_tilt_series(self, tilt_series: TiltSeries) -> _TiltSeriesImages:
         """Return a new instance of another geometry for the same tilt images."""
         return _TiltSeriesImages(
-            tilt_series, self.preprocessor, cache=self.cache, selection=self.selection
+            tilt_series,
+            self.preprocessor,
+            cache=self.cache,
+            selection=self.selection,
+            filters=self.filters,
+        )
+
+    def with_filters(self, *filters: TiltImageFilter) -> _TiltSeriesImages:
+        """Return a new instance with additional filters for the reconstruction."""
+        if any(_is_position_dependent(filt) for filt in filters):
+            raise ValueError(
+                "Position-dependent filters cannot be applied in the reconstruction. "
+                "Add them to the preprocessor."
+            )
+        return _TiltSeriesImages(
+            self.tilt_series,
+            self.preprocessor,
+            cache=self.cache,
+            selection=self.selection,
+            filters=self.filters + filters,
         )
 
     def select_tilts(self, indices: NDArray[np.intp]) -> _TiltSeriesImages:
@@ -1346,6 +1416,7 @@ class _TiltSeriesImages:
             preprocessor,
             cache=self.cache,
             selection=selection,
+            filters=tuple(_select_filter_tilts(filt, indices) for filt in self.filters),
         )
 
     def _load(self, binsize: int) -> NDArray[np.float32]:
