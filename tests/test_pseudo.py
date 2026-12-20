@@ -1821,6 +1821,93 @@ def test_filters_are_applied_to_the_right_tilts(blob_tilt_series):
     assert_allclose(out, ref * factors, rtol=1e-4, atol=1e-4)
 
 
+def _bfactor_filter(freq_y, freq_x, index):
+    bfactor = 2.0 * index
+    return np.exp(-bfactor * (freq_y**2 + freq_x**2) / 4)
+
+
+def test_reconstruction_filters(blob_tilt_series):
+    mole = Molecules(BLOBS + CENTER, Rotation.random(len(BLOBS), random_state=15))
+    # the same as the filter of the preprocessor if the images are not normalized
+    plain = TiltImagePreprocessor(normalize=False)
+    loader = _loader(blob_tilt_series, mole, preprocess=plain)
+    assert loader.reconstruction_filters == ()
+    out = loader.with_reconstruction_filters(_bfactor_filter)
+    assert isinstance(out, BackProjectionLoader)
+    assert out.reconstruction_filters == (_bfactor_filter,)
+    assert loader.reconstruction_filters == ()  # not modified
+    assert out.preprocessor is plain
+    ref = _loader(
+        blob_tilt_series, mole, preprocess=plain.with_filters(_bfactor_filter)
+    )
+    expected = ref.asnumpy()
+    atol = 0.02 * expected.max()
+    assert_allclose(out.asnumpy(), expected, atol=atol)
+    assert np.abs(loader.asnumpy() - expected).max() > 10 * atol
+    # the filters are kept in the derived loaders
+    assert_allclose(
+        out.replace(output_shape=(9, 9, 9)).binning(2).asnumpy(),
+        ref.replace(output_shape=(9, 9, 9)).binning(2).asnumpy(),
+        atol=atol,
+    )
+    assert_allclose(
+        out.exclude_tilts(EXCLUDED).asnumpy(),
+        ref.exclude_tilts(EXCLUDED).asnumpy(),
+        atol=atol,
+    )
+    for scale in (IMAGE_SCALE, 0.6):  # with or without sharing the images
+        other = blob_tilt_series.replace(scale=scale)
+        assert_allclose(
+            out.with_tilt_series(other).asnumpy(),
+            ref.with_tilt_series(other).asnumpy(),
+            atol=atol,
+        )
+    shape = (20, 40, 40)
+    assert_allclose(
+        out.reconstruct_tomogram(shape, patch_size=16, dtype=np.float32),
+        ref.reconstruct_tomogram(shape, patch_size=16, dtype=np.float32),
+        atol=atol,
+    )
+    # filters are added
+    twice = out.with_reconstruction_filters(lambda fy, fx, index: 2.0)
+    assert len(twice.reconstruction_filters) == 2
+    assert_allclose(twice.asnumpy(), out.asnumpy() * 2, atol=1e-4)
+
+
+def test_reconstruction_filters_share_images(blob_tilt_series, monkeypatch):
+    from acryo.loader._back_projection import _TiltSeriesImages
+
+    loaded: list[int] = []
+    _load = _TiltSeriesImages._load
+
+    def _recorded_load(self, binsize):
+        loaded.append(binsize)
+        return _load(self, binsize)
+
+    monkeypatch.setattr(_TiltSeriesImages, "_load", _recorded_load)
+    loader = _loader(blob_tilt_series, Molecules(BLOBS + CENTER))
+    expected = loader.asnumpy()
+    loaded.clear()
+    with loader.cache_tilt_images():
+        out = loader.with_reconstruction_filters(_bfactor_filter)
+        filtered = out.asnumpy()
+        # the reconstructor is not shared
+        assert_allclose(loader.asnumpy(), expected, atol=1e-5)
+        assert_allclose(out.asnumpy(), filtered, atol=1e-5)
+        assert np.abs(filtered - expected).max() > 0.1 * expected.max()
+        assert loaded == [1]
+
+
+def test_position_dependent_reconstruction_filter(blob_tilt_series):
+    from acryo.ctf import TiltSeriesCTF
+
+    ctf = TiltSeriesCTF(defocus_u=np.full(TILT_ANGLES.size, -2.0))
+    ts = blob_tilt_series.replace(ctf=ctf)
+    loader = _loader(ts, Molecules(BLOBS + CENTER))
+    with pytest.raises(ValueError, match="Position-dependent"):
+        loader.with_reconstruction_filters(ts.ctf_correction())
+
+
 def test_reconstruct_tomogram_with_filters(blob_tilt_series):
     # the tomogram is reconstructed from the preprocessed images
     preprocessor = TiltImagePreprocessor(normalize=False)

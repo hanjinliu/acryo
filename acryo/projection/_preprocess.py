@@ -20,16 +20,20 @@ if TYPE_CHECKING:
 
 
 class TiltImageFilter(Protocol):
-    """Protocol of a Fourier filter applied to each tilt image in preprocessing.
+    """Protocol of a Fourier filter applied to each tilt image.
+
+    Filters are applied in preprocessing (see :class:`TiltImagePreprocessor`) or in the
+    reconstruction (see :class:`DirectFourierReconstructor`).
 
     The filter is called with the spatial frequencies and the index of the tilt, and
     returns the values multiplied to the Fourier transform of the tilt image. The tilt
-    images are filtered patch by patch (see :class:`TiltImagePreprocessor`). Usually,
-    the filter is called once for each tilt image, and the values are multiplied to
-    all the patches. If the filter has the attribute ``position_dependent = True``
-    (such as :class:`acryo.ctf.PatchCTFCorrection`), it is called for each patch with
-    the additional keyword argument ``position``, the (y, x) coordinates of the center
-    of the patch in nm from the center of the tilt image (``size // 2``).
+    images are filtered patch by patch. Usually, the filter is called once for each
+    tilt image, and the values are multiplied to all the patches. If the filter has the
+    attribute ``position_dependent = True`` (such as
+    :class:`acryo.ctf.PatchCTFCorrection`), it is called for each patch with the
+    additional keyword argument ``position``, the (y, x) coordinates of the center of
+    the patch in nm from the center of the tilt image (``size // 2``). Such filters are
+    only available in preprocessing.
     """
 
     def __call__(
