@@ -591,3 +591,61 @@ def test_normalize_input():
     assert m[-1, :, :].sum() == 0
     assert m[:, :, 0].sum() == 0
     assert m[:, :, -1].sum() == 0
+
+
+@pytest.mark.parametrize("shape", [(9, 10, 11), (15, 14, 16)])
+def test_fftconvolve_valid(shape):
+    from scipy.signal import convolve
+    from acryo.backend import NUMPY_BACKEND
+    from acryo.backend._zncc import fftconvolve_valid
+
+    rng = np.random.default_rng(0)
+    img = rng.normal(size=(15, 16, 17)).astype(np.float32)
+    kernel = rng.normal(size=shape).astype(np.float32)
+    out = fftconvolve_valid(img, kernel, NUMPY_BACKEND)
+    assert_allclose(
+        out, convolve(img, kernel, mode="valid", method="direct"), rtol=1e-3, atol=1e-3
+    )
+
+
+def test_missing_wedge_mask_cache(monkeypatch):
+    import copy
+    from acryo.tilt import SingleAxis, single_axis
+
+    ncalls = 0
+    create_mask = SingleAxis.create_mask
+
+    def _create_mask(self, *args, **kwargs):
+        nonlocal ncalls
+        ncalls += 1
+        return create_mask(self, *args, **kwargs)
+
+    monkeypatch.setattr(SingleAxis, "create_mask", _create_mask)
+
+    rng = np.random.default_rng(0)
+    template, img = rng.normal(size=(2, 12, 12, 12)).astype(np.float32)
+    kwargs = {"rotations": ((20, 10), (0, 0), (0, 0)), "tilt": (-60, 60)}
+    model = ZNCCAlignment(template, **kwargs)
+    quats = Rotation.random(2, random_state=0).as_quat()
+    results = [model.landscape(img, (2, 2, 2), quaternion=q) for q in quats]
+    assert results[0].shape[0] == 5
+    assert ncalls == 2  # once for each subvolume
+
+    # the mask must follow the orientation of the subvolume
+    for quat, result in zip(quats, results):
+        fresh = ZNCCAlignment(template, **kwargs)
+        assert_allclose(fresh.landscape(img, (2, 2, 2), quaternion=quat), result)
+    assert not np.allclose(results[0], results[1])
+
+    # the returned mask is not the cached one
+    mask = model.get_missing_wedge_mask(quats[1])
+    mask[:] = 0
+    assert_allclose(model.landscape(img, (2, 2, 2), quaternion=quats[1]), results[1])
+
+    # the mask must follow the tilt model replaced in a shallow copy
+    copied = copy.copy(model)
+    copied._tilt_model = single_axis((-30, 30))
+    fresh = ZNCCAlignment(template, rotations=kwargs["rotations"], tilt=(-30, 30))
+    expected = fresh.landscape(img, (2, 2, 2), quaternion=quats[1])
+    assert not np.allclose(expected, results[1])
+    assert_allclose(copied.landscape(img, (2, 2, 2), quaternion=quats[1]), expected)

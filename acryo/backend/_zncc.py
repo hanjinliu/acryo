@@ -33,7 +33,7 @@ def ncc_landscape_no_pad(
     img1: AnyArray[np.float32],
     backend: Backend,
 ) -> AnyArray[np.float32]:
-    corr = fftconvolve(img0, img1[::-1, ::-1, ::-1], backend)[1:-1, 1:-1, 1:-1]
+    corr = fftconvolve_valid(img0, img1[::-1, ::-1, ::-1], backend)[1:-1, 1:-1, 1:-1]
 
     win_sum1 = _window_sum_3d(img0, img1.shape, backend=backend)
     win_sum2 = _window_sum_3d(img0**2, img1.shape, backend=backend)
@@ -198,38 +198,22 @@ def _get_padding_width(max_shifts: tuple[int, ...]) -> list[tuple[int, int]]:
     return pad_width
 
 
-def fftconvolve(
+def fftconvolve_valid(
     in1: AnyArray[np.float32],
     in2: AnyArray[np.float32],
     backend: Backend,
-):
+) -> AnyArray[np.float32]:
+    """Convolution in the region where ``in2`` is completely inside ``in1``."""
     s1 = in1.shape
     s2 = in2.shape
 
-    # shape = in1.shape
-    shape = [s1[i] + s2[i] - 1 for i in range(in1.ndim)]
-
-    # convolve in the frequency domain
-    fshape: tuple[int, int, int] = tuple(
-        next_fast_len(shape[a], False) for a in range(in1.ndim)  # type: ignore
-    )
+    # The circular convolution of this size wraps only the elements after `s1` of the
+    # full convolution, which are added to the elements before `s2 - 1`. The valid
+    # region is not affected, so padding to `s1 + s2 - 1` is not needed.
+    fshape = tuple(next_fast_len(n, False) for n in s1)
 
     sp1 = backend.rfftn(in1, fshape)
     sp2 = backend.rfftn(in2, fshape)
     ret = backend.irfftn(sp1 * sp2, fshape)
 
-    fslice = tuple([slice(sz) for sz in shape])
-    ret = ret[fslice]
-
-    return _apply_conv_mode(ret, s1, s2)
-
-
-def _apply_conv_mode(
-    ret: AnyArray[np.float32], s1: tuple[int, ...], s2: tuple[int, ...]
-):
-    shape_valid = np.array([s1[a] - s2[a] + 1 for a in range(ret.ndim)], dtype=np.int32)
-    currshape = np.array(ret.shape)
-    startind = (currshape - shape_valid) // 2
-    endind = startind + shape_valid
-    sl = [slice(startind[k], endind[k]) for k in range(len(endind))]
-    return ret[tuple(sl)]
+    return ret[tuple(slice(n2 - 1, n1) for n1, n2 in zip(s1, s2))]
