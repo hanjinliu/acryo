@@ -21,6 +21,7 @@ from acryo._types import RotationType, subpixel, degree
 from acryo._utils import compose_matrices
 from acryo._dask import DaskTaskPool, compute
 from acryo.backend import Backend, AnyArray, NUMPY_BACKEND, build_mesh
+from acryo.backend._workspace import reuse_arrays
 from acryo.alignment._bound import ParametrizedModel
 from acryo.tilt import single_axis, TiltSeriesModel, no_wedge
 
@@ -383,15 +384,16 @@ class BaseAlignmentModel(ABC):
         else:
             _align_fn = self._optimize_single
         _template, _mask = self._get_template_and_mask_input(backend=xp)
-        return _align_fn(
-            xp.asarray(img),
-            _template,
-            _mask,
-            max_shifts,
-            _quat,
-            _pos,
-            xp,
-        )
+        with reuse_arrays():
+            return _align_fn(
+                xp.asarray(img),
+                _template,
+                _mask,
+                max_shifts,
+                _quat,
+                _pos,
+                xp,
+            )
 
     def fit(
         self,
@@ -504,15 +506,16 @@ class BaseAlignmentModel(ABC):
 
         # Calculate the landscape
         pad = 2 if _need_upsample else 0  # to avoid edge effect
-        lds = fn(
-            xp.asarray(img),
-            _template,
-            _mask,
-            max_shifts=tuple(m + pad for m in max_shifts),  # type: ignore
-            quaternion=_quat,
-            pos=_pos,
-            backend=xp,
-        )
+        with reuse_arrays():
+            lds = fn(
+                xp.asarray(img),
+                _template,
+                _mask,
+                max_shifts=tuple(m + pad for m in max_shifts),  # type: ignore
+                quaternion=_quat,
+                pos=_pos,
+                backend=xp,
+            )
 
         if _need_upsample:
             # Create a mesh coordinates for upsampling

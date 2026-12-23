@@ -102,6 +102,12 @@ class Backend:
         """Hash using the backend module."""
         return hash(self._xp_)
 
+    def __eq__(self, other: Any) -> bool:
+        """Backends of the same module are equal, so that they share the caches."""
+        if not isinstance(other, Backend):
+            return NotImplemented
+        return self._xp_ is other._xp_
+
     def __repr__(self) -> str:
         return f"Backend<{self.name}>"
 
@@ -199,8 +205,29 @@ class Backend:
         """Return the mean of array elements over a given axis."""
         return self._xp_.mean(x, axis=axis)
 
-    def cumsum(self, x: AnyArray[_T], axis: int | None = None) -> AnyArray[_T]:
-        return self._xp_.cumsum(x, axis=axis)  # type: ignore
+    def cumsum(
+        self,
+        x: AnyArray[_T],
+        axis: int | None = None,
+        out: AnyArray[_T] | None = None,
+    ) -> AnyArray[_T]:
+        return self._xp_.cumsum(x, axis=axis, out=out)  # type: ignore
+
+    def multiply(
+        self, x: AnyArray[_T], y: AnyArray[_T], out: AnyArray[_T] | None = None
+    ) -> AnyArray[_T]:
+        """Return the product of two arrays."""
+        return self._xp_.multiply(x, y, out=out)  # type: ignore
+
+    def subtract(
+        self, x: AnyArray[_T], y: AnyArray[_T], out: AnyArray[_T] | None = None
+    ) -> AnyArray[_T]:
+        """Return the difference of two arrays."""
+        return self._xp_.subtract(x, y, out=out)  # type: ignore
+
+    def empty(self, shape: int | tuple[int, ...], dtype=None) -> AnyArray[Any]:
+        """Return a new array of given shape and type, without initialization."""
+        return self._xp_.empty(shape, dtype)  # type: ignore
 
     def sqrt(self, x: AnyArray[_T]) -> AnyArray[_T]:
         """Return the non-negative square-root of an array."""
@@ -289,18 +316,20 @@ class Backend:
         x: AnyArray[np.float32] | AnyArray[np.complex64],
         s: tuple[int, int, int] | None = None,
         axes: int | tuple[int, ...] | None = None,
+        overwrite_x: bool = False,
     ) -> AnyArray[np.complex64]:
         """N-dimensional FFT."""
-        return self._fft_.fftn(x, s, axes)  # type: ignore
+        return self._fft_.fftn(x, s, axes, overwrite_x=overwrite_x)  # type: ignore
 
     def ifftn(
         self,
         x: AnyArray[np.float32] | AnyArray[np.complex64],
         s: tuple[int, int, int] | None = None,
         axes: int | tuple[int, ...] | None = None,
+        overwrite_x: bool = False,
     ) -> AnyArray[np.complex64]:
         """N-dimensional inverse FFT."""
-        return self._fft_.ifftn(x, s, axes)  # type: ignore
+        return self._fft_.ifftn(x, s, axes, overwrite_x=overwrite_x)  # type: ignore
 
     def rfftn(
         self,
@@ -476,9 +505,18 @@ class Backend:
         )
         return out
 
-    def lowpass_filter_ft(self, img, cutoff, order: int = 2) -> AnyArray[np.complex64]:
+    def lowpass_filter_ft(
+        self,
+        img,
+        cutoff,
+        order: int = 2,
+        axes: tuple[int, ...] | None = None,
+        overwrite_x: bool = False,
+    ) -> AnyArray[np.complex64]:
         """Lowpass filter in Fourier space."""
-        return _bandpass.lowpass_filter_ft(self, self.asarray(img), cutoff, order)
+        return _bandpass.lowpass_filter_ft(
+            self, self.asarray(img), cutoff, order, axes=axes, overwrite_x=overwrite_x
+        )
 
     def lowpass_filter(self, img, cutoff, order: int = 2) -> AnyArray[np.float32]:
         """Lowpass filter in real space."""
