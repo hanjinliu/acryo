@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from abc import ABC, abstractmethod
+import threading
 from typing import (
     Callable,
     Iterable,
@@ -86,6 +87,34 @@ class TemplateMaskCache:
 
     def set(self, backend: Backend, template: _Template, mask: _Mask):
         self._dict[backend] = template, mask
+
+
+class MissingWedgeMaskCache(threading.local):
+    """Cache of the last missing wedge mask used in each thread.
+
+    A subvolume is compared with all the templates and rotations in a single thread
+    using the same mask, which is much slower to create than to apply. The cache may be
+    shared by shallow copies of a model with different tilt models.
+    """
+
+    def __init__(self):
+        self._tilt_model: TiltSeriesModel | None = None
+        self._key: tuple[str, bytes] | None = None
+        self._mask: AnyArray[np.float32] | None = None
+
+    def get(
+        self,
+        tilt_model: TiltSeriesModel,
+        backend: Backend,
+        quat: NDArray[np.float32],
+        create: Callable[[], AnyArray[np.float32]],
+    ) -> AnyArray[np.float32]:
+        key = (backend.name, np.asarray(quat, dtype=np.float64).tobytes())
+        if self._tilt_model is not tilt_model or self._key != key:
+            self._mask = create()
+            self._tilt_model = tilt_model
+            self._key = key
+        return self._mask  # type: ignore
 
 
 class BaseAlignmentModel(ABC):
@@ -877,6 +906,7 @@ class TomographyInput(RotationImplemented):
             tilt_model = single_axis(tilt)
 
         self._tilt_model: TiltSeriesModel = tilt_model
+        self._wedge_mask_cache = MissingWedgeMaskCache()
         super().__init__(template, mask, rotations)
 
     @classmethod
@@ -967,13 +997,26 @@ class TomographyInput(RotationImplemented):
             Missing wedge mask array.
         """
         xp = backend or Backend()
-        return self._get_missing_wedge_mask(quat, xp)
+        return self._create_missing_wedge_mask(quat, xp)
 
     def _get_missing_wedge_mask(
         self,
         quat: NDArray[np.float32],
         backend: Backend,
-    ) -> AnyArray[np.float32] | int:
+    ) -> AnyArray[np.float32]:
+        """Get the missing wedge mask, which is cached and must not be modified."""
+        return self._wedge_mask_cache.get(
+            self._tilt_model,
+            backend,
+            quat,
+            lambda: self._create_missing_wedge_mask(quat, backend),
+        )
+
+    def _create_missing_wedge_mask(
+        self,
+        quat: NDArray[np.float32],
+        backend: Backend,
+    ) -> AnyArray[np.float32]:
         """Create a mask that covers tomographical missing wedge."""
         mask = self._tilt_model.create_mask(
             Rotation.from_quat(quat),
