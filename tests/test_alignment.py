@@ -608,6 +608,95 @@ def test_fftconvolve_valid(shape):
     )
 
 
+@pytest.mark.parametrize("scale", [1e-4, 1.0, 1e4])
+def test_fftconvolve_valid_scale(scale):
+    from scipy.signal import convolve
+    from acryo.backend import NUMPY_BACKEND
+    from acryo.backend._zncc import fftconvolve_valid
+
+    rng = np.random.default_rng(0)
+    img = rng.normal(size=(15, 16, 17)).astype(np.float32)
+    kernel = rng.normal(size=(10, 11, 12)).astype(np.float32)
+    out = fftconvolve_valid(
+        img,
+        kernel * np.float32(scale),
+        NUMPY_BACKEND,
+        ssq1=np.sum(img**2),
+        ssq2=np.sum(kernel**2) * scale**2,
+    )
+    ref = convolve(img, kernel, mode="valid", method="direct")
+    assert_allclose(out / scale, ref, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("model", [ZNCCAlignment, NCCAlignment, PCCAlignment])
+def test_reusing_temporary_arrays(model):
+    from acryo.backend import _workspace
+
+    rng = np.random.default_rng(0)
+    imgs = rng.normal(size=(3, 12, 13, 14)).astype(np.float32)
+    mdl = model(imgs[0], rotations=((10, 10), (0, 0), (0, 0)), cutoff=0.5)
+    # the temporary arrays must not be a part of the outputs
+    out = [mdl.landscape(img, (2, 2, 2)) for img in imgs]
+    out_copy = [o.copy() for o in out]
+    aligned = [mdl.align(img, (2, 2, 2)) for img in imgs]
+    for o, ref, img, res in zip(out, out_copy, imgs, aligned):
+        assert_allclose(o, ref, rtol=0, atol=0)
+        assert_allclose(o, mdl.landscape(img, (2, 2, 2)), rtol=0, atol=0)
+        assert mdl.align(img, (2, 2, 2)).score == res.score
+    assert _workspace._WORKSPACE.arrays is None
+
+
+@pytest.mark.parametrize("model", [ZNCCAlignment, NCCAlignment])
+@pytest.mark.parametrize("cutoff", [None, 0.3])
+@pytest.mark.parametrize("batch_size", [1, 4, 100])
+def test_landscape_of_stacked_rotations(model, cutoff, batch_size, monkeypatch):
+    from acryo.alignment import _concrete
+
+    rng = np.random.default_rng(0)
+    shape = (12, 13, 14)
+    img = (rng.normal(size=shape) + 2).astype(np.float32)
+    # templates of very different scales
+    temps = [rng.normal(size=shape).astype(np.float32) * s for s in (1, 1000)]
+    mask = rng.random(shape).astype(np.float32)
+    quat = np.array([0.1, 0.2, 0.3, 0.9])
+    kwargs = dict(cutoff=cutoff, tilt=(-60, 60), rotations=((10, 10), (5, 5), (0, 0)))
+    ncalls = 0
+
+    class CustomModel(model):
+        """Images are not stacked because of this method."""
+
+        def pre_transform(self, image, backend):
+            nonlocal ncalls
+            ncalls += 1
+            assert image.ndim == 3
+            return super().pre_transform(image, backend)
+
+    monkeypatch.setattr(_concrete, "get_batch_size", lambda *_: batch_size)
+    out = model(temps, mask, **kwargs).landscape(img, (2, 1.5, 2), quat, upsample=2)
+    custom_model = CustomModel(temps, mask, **kwargs)
+    ncalls = 0
+    ref = custom_model.landscape(img, (2, 1.5, 2), quat, upsample=2)
+    assert ncalls == out.shape[0] == 18  # 2 templates x 9 rotations
+    assert_allclose(out, ref, atol=1e-5)
+
+
+def test_batch_size():
+    from acryo.backend._zncc import get_batch_size
+
+    assert get_batch_size((200, 200, 200), (3, 3, 3)) == 1
+    assert get_batch_size((20, 20, 20), (3, 3, 3)) > 1
+
+
+def test_backend_is_shared_in_caches():
+    from acryo.backend import Backend
+    from acryo.backend._bandpass import nd_butterworth_weight
+
+    assert Backend("numpy") == Backend("numpy")
+    args = ((12, 13, 14), 0.3, 2, False)
+    w0 = nd_butterworth_weight(*args, Backend("numpy"))
+    assert nd_butterworth_weight(*args, Backend("numpy")) is w0
+
+
 def test_missing_wedge_mask_cache(monkeypatch):
     import copy
     from acryo.tilt import SingleAxis, single_axis

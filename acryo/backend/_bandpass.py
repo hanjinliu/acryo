@@ -14,18 +14,19 @@ def lowpass_filter_ft(
     img: AnyArray[np.float32],
     cutoff: float,
     order: int = 2,
+    axes: tuple[int, ...] | None = None,
+    overwrite_x: bool = False,
 ):
-    """Apply a low-pass filter and return the result in Fourier space."""
-    if cutoff >= 0.5 * np.sqrt(img.ndim) or cutoff <= 0:
-        return backend.fftn(img)
-    weight = nd_butterworth_weight(
-        img.shape,
-        cutoff,
-        order,
-        real=False,
-        backend=backend,
-    )
-    return weight * backend.fftn(img)
+    """Apply a low-pass filter and return the result in Fourier space.
+
+    If given, ``axes`` must be the last axes of the image.
+    """
+    shape = img.shape if axes is None else img.shape[-len(axes) :]
+    out = backend.fftn(img, axes=axes, overwrite_x=overwrite_x)
+    if cutoff >= 0.5 * np.sqrt(len(shape)) or cutoff <= 0:
+        return out
+    out *= nd_butterworth_weight(shape, cutoff, order, real=False, backend=backend)
+    return out
 
 
 def lowpass_filter(
