@@ -81,6 +81,7 @@ def _make_project(
     seed: int = 0,
     ctf: bool = True,
     hand: int = -1,
+    dose: np.ndarray | None = None,
 ) -> tuple[dict, list[np.ndarray]]:
     """Make a RELION project with motion-corrected tilt images and STAR files."""
     rng = np.random.default_rng(seed)
@@ -111,6 +112,8 @@ def _make_project(
         if ctf:
             for key, values in _defocus().items():
                 columns[key] = values.tolist()
+        if dose is not None:
+            columns["rlnMicrographPreExposure"] = dose.tolist()
         _write_star(
             root / "AlignTiltSeries/job005/tilt_series" / f"{name}.star",
             {name: columns},
@@ -334,3 +337,15 @@ def test_image_path_length():
         TiltSeries(tilt_angles=[0.0, 1.0], tilt_axis_angle=0.0, image_path=["a.mrc"])
     ts = TiltSeries(tilt_angles=[0.0], tilt_axis_angle=0.0, image_path=["a.mrc"])
     assert ts.image_path == (Path("a.mrc"),)
+
+
+def test_cumulative_dose(tmp_path):
+    path = tmp_path / "AlignTiltSeries/job005/tilt_series.star"
+    dose = 3.0 * np.array([5, 3, 1, 0, 2, 4, 6])
+    _make_project(tmp_path, dose=dose)
+    assert_allclose(TiltSeries.from_relion_tilt_series_star(path).cumulative_dose, dose)
+    # the dose was not given to RELION
+    _make_project(tmp_path, dose=np.zeros(NTILTS))
+    assert TiltSeries.from_relion_tilt_series_star(path).cumulative_dose is None
+    _make_project(tmp_path)
+    assert TiltSeries.from_relion_tilt_series_star(path).cumulative_dose is None
