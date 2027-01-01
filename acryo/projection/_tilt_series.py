@@ -21,6 +21,7 @@ from acryo.projection._local_shifts import (
     _readonly,
     as_local_shift_model,
 )
+from acryo.projection._mdoc import read_mdoc_dose
 
 if TYPE_CHECKING:
     from typing_extensions import Self
@@ -82,6 +83,14 @@ class TiltSeries:
     ctf : TiltSeriesCTF, optional
         CTF parameters of each tilt. If given, the CTF of the tilt images is corrected
         by :class:`BackProjectionLoader` (see :meth:`ctf_correction`).
+    cumulative_dose : (T,) array, optional
+        Cumulative electron dose in e⁻/Å² that the sample had received before each tilt
+        image was taken (the dose of the image itself is not included), as
+        ``rlnMicrographPreExposure`` of RELION. It is not used for the reconstruction
+        by default. See also :meth:`with_dose_per_tilt`.
+    acquisition_order : (T,) array of int, optional
+        Order in which the tilt images were taken (0 for the first image). Numbers may
+        be skipped if some of the images are not in the tilt series.
     """
 
     tilt_angles: NDArray[np.float64]
@@ -96,6 +105,8 @@ class TiltSeries:
     image_indices: NDArray[np.intp] | None = None
     scale: nm | None = None
     ctf: TiltSeriesCTF | None = None
+    cumulative_dose: NDArray[np.float64] | None = None
+    acquisition_order: NDArray[np.intp] | None = None
 
     def __post_init__(self):
         tilt_angles = _readonly(np.asarray(self.tilt_angles, dtype=np.float64))
@@ -153,6 +164,31 @@ class TiltSeries:
                     f"'ctf' has the parameters of {self.ctf.ntilts} tilts, but the "
                     f"tilt series has {ntilts} tilts."
                 )
+        if self.cumulative_dose is not None:
+            dose = np.asarray(self.cumulative_dose, dtype=np.float64)
+            if dose.shape != (ntilts,):
+                raise ValueError(
+                    f"'cumulative_dose' must be a ({ntilts},) array, got {dose.shape}."
+                )
+            if not np.all(np.isfinite(dose) & (dose >= 0)):
+                raise ValueError("'cumulative_dose' must be finite and non-negative.")
+            _set(self, "cumulative_dose", _readonly(dose))
+        if self.acquisition_order is not None:
+            order = np.asarray(self.acquisition_order)
+            if order.shape != (ntilts,) or not np.issubdtype(order.dtype, np.integer):
+                raise ValueError(
+                    f"'acquisition_order' must be ({ntilts},) integers, got "
+                    f"{order.shape} {order.dtype}."
+                )
+            if order.min() < 0 or np.unique(order).size != ntilts:
+                raise ValueError(
+                    "'acquisition_order' must be unique non-negative integers."
+                )
+            _set(self, "acquisition_order", _readonly(order.astype(np.intp)))
+        elif self.cumulative_dose is not None:
+            # [40, 10, 0, 20, 30] -> argsort x2 -> [4, 1, 0, 2, 3]
+            order = np.argsort(np.argsort(self.cumulative_dose))
+            _set(self, "acquisition_order", _readonly(order.astype(np.intp)))
 
     def __repr__(self) -> str:
         angles = self.tilt_angles
@@ -176,12 +212,49 @@ class TiltSeries:
         """Return a new tilt series with the given attributes replaced."""
         return dataclasses.replace(self, **kwargs)
 
+    def with_dose_per_tilt(
+        self,
+        dose_per_tilt: float,
+        *,
+        acquisition_order: NDArray[np.integer] | None = None,
+    ) -> Self:
+        """Return a new tilt series with the dose accumulated by a constant dose.
+
+        ``cumulative_dose`` is set to ``acquisition_order * dose_per_tilt``, so the dose
+        of the images that were taken but are not in the tilt series, such as the
+        excluded views, is included. This is useful if the dose was not calibrated in
+        SerialEM and is not recorded in the .mdoc file.
+
+        Parameters
+        ----------
+        dose_per_tilt : float
+            Dose of each tilt image in e⁻/Å².
+        acquisition_order : NDArray[np.integer] or None, optional
+            Acquisition order of the tilts to override.
+
+        Examples
+        --------
+        >>> ts = TiltSeries.from_etomo_directory(path, scale=0.217)
+        >>> ts = ts.with_dose_per_tilt(3.0)
+        """
+        if not (np.isfinite(dose_per_tilt) and dose_per_tilt > 0):
+            raise ValueError(f"'dose_per_tilt' must be positive, got {dose_per_tilt}.")
+        if acquisition_order is None:
+            if self.acquisition_order is not None:
+                acquisition_order = self.acquisition_order
+            else:
+                raise ValueError("Cannot determine acquisition order.")
+        else:
+            acquisition_order = np.asarray(acquisition_order)
+            self = self.replace(acquisition_order=acquisition_order)
+        return self.replace(cumulative_dose=acquisition_order * dose_per_tilt)
+
     def select_tilts(self, indices: ArrayLike) -> Self:
         """Return the tilt series of the selected tilts.
 
-        The alignment, ``local_shifts_2d``, ``image_path``, ``image_indices`` and
-        ``ctf`` of the selected tilts are kept, so the selected tilts are projected and
-        read from the same images as before.
+        The alignment, ``local_shifts_2d``, ``image_path``, ``image_indices``, ``ctf``,
+        ``cumulative_dose`` and ``acquisition_order`` of the selected tilts are kept, so
+        the selected tilts are projected and read from the same images as before.
 
         Parameters
         ----------
@@ -217,6 +290,14 @@ class TiltSeries:
             image_path=image_path,
             image_indices=image_indices,
             ctf=self.ctf.select_tilts(idx) if self.ctf is not None else None,
+            cumulative_dose=(
+                self.cumulative_dose[idx] if self.cumulative_dose is not None else None
+            ),
+            acquisition_order=(
+                self.acquisition_order[idx]
+                if self.acquisition_order is not None
+                else None
+            ),
         )
 
     @property
@@ -444,6 +525,7 @@ class TiltSeries:
         local_alignment: Literal["none", "shift", "full"] = "none",
         local_alignment_file: str | Path | None = None,
         ctf: bool | str | Path = True,
+        mdoc: str | Path | None = None,
     ) -> TiltSeries:
         """Read the alignment of an IMOD etomo directory.
 
@@ -497,6 +579,16 @@ class TiltSeries:
             at each frequency in pixels is the fitted one. The handedness of the defocus gradient is
             not read (see :meth:`ctf_correction`), and a warning is issued if
             ``InvertTiltAngles`` is set.
+        mdoc : str or Path, optional
+            The .mdoc file of SerialEM, relative to ``path``, from which
+            ``cumulative_dose`` and ``acquisition_order`` are read. By default,
+            ``X.mrc.mdoc`` is used for the tilt images ``X.mrc``, or the first .mdoc
+            file in the directory if not found. The images are identified by the tilt
+            angles, so their order can be different. ``PriorRecordDose``, or
+            ``ExposureDose`` accumulated in the order of ``DateTime``, is used. They are
+            0 if the dose is not calibrated in SerialEM. In this case,
+            ``cumulative_dose`` is not set, but can be set by
+            :meth:`with_dose_per_tilt`.
         """
         import etomofiles
 
@@ -559,6 +651,13 @@ class TiltSeries:
                 tilt_axis_angle=tilt_axis_angle,
                 scale=scale,
             )
+        cumulative_dose, acquisition_order = read_mdoc_dose(
+            image_path,
+            [path, image_path.parent],
+            mdoc=mdoc,
+            tilt_angles=df["rawtlt"].to_numpy(),
+            indices=df["idx_tilt"].to_numpy(),
+        )
         return cls(
             tilt_angles=df["tlt"].to_numpy(),
             tilt_axis_angle=tilt_axis_angle,
@@ -569,6 +668,8 @@ class TiltSeries:
             image_indices=df["idx_tilt"].to_numpy(),
             scale=scale,
             ctf=tilt_ctf,
+            cumulative_dose=cumulative_dose,
+            acquisition_order=acquisition_order,
         )
 
     @classmethod
@@ -577,10 +678,14 @@ class TiltSeries:
         path: str | Path,
         scale: nm,
         image_path: str | Path | None = None,
+        *,
+        mdoc: str | Path | None = None,
     ) -> TiltSeries:
         """Read the alignment of an AreTomo .aln file.
 
-        ``alnfile`` is required.
+        ``alnfile`` is required. The images are numbered differently in the .aln file
+        (``SEC``) by the version of AreTomo (from 0 or 1, and with or without the dark
+        images), which is determined from ``RawSize`` and ``DarkFrame`` in the file.
 
         Parameters
         ----------
@@ -590,6 +695,16 @@ class TiltSeries:
             Pixel size of the raw tilt images in nm.
         image_path : str or Path, optional
             Path to the tilt images. By default, the .mrc file of the same name.
+        mdoc : str or Path, optional
+            The .mdoc file of SerialEM, relative to the directory of the .aln file, from
+            which ``cumulative_dose`` and ``acquisition_order`` are read. By default,
+            ``X.mrc.mdoc`` is used for the tilt images ``X.mrc``, or the first .mdoc
+            file in the directory if not found. The images are identified by the tilt
+            angles, so their order can be different. ``PriorRecordDose``, or
+            ``ExposureDose`` accumulated in the order of ``DateTime``, is used. They are
+            0 if the dose is not calibrated in SerialEM. In this case,
+            ``cumulative_dose`` is not set, but can be set by
+            :meth:`with_dose_per_tilt`.
         """
         import alnfile
 
@@ -598,13 +713,25 @@ class TiltSeries:
         if image_path is None:
             image_path = path.with_suffix(".mrc")
         translations = df[["ty", "tx"]].to_numpy(dtype=np.float64) * scale
+        image_indices, nimages = _aretomo_image_indices(path, df["sec"].to_numpy())
+        cumulative_dose, acquisition_order = read_mdoc_dose(
+            Path(image_path),
+            [path.parent, Path(image_path).parent],
+            mdoc=mdoc,
+            tilt_angles=df["tilt"].to_numpy(),
+            indices=image_indices,
+            # the tilt angles may include the offset estimated by AreTomo
+            nimages=nimages,
+        )
         return cls(
             tilt_angles=df["tilt"].to_numpy(),
             tilt_axis_angle=df["rot"].to_numpy(),
             sample_translations=translations,
             image_path=image_path,
-            image_indices=df["sec"].to_numpy() - 1,
+            image_indices=image_indices,
             scale=scale,
+            cumulative_dose=cumulative_dose,
+            acquisition_order=acquisition_order,
         )
 
     @classmethod
@@ -627,7 +754,9 @@ class TiltSeries:
         so the centered coordinates of RELION (such as
         ``rlnCenteredCoordinateXAngst``) are the coordinates of this class. Tilt
         series that are not aligned yet are read with the nominal tilt angles and
-        tilt axis angle. ``starfile-rs`` is required.
+        tilt axis angle. ``rlnMicrographPreExposure`` is read as ``cumulative_dose``,
+        unless it is not found or 0 for all the tilts (the dose was not given to
+        RELION). ``starfile-rs`` is required.
 
         Parameters
         ----------
@@ -737,6 +866,7 @@ class TiltSeries:
             image_indices=None if not any(image_indices) else image_indices,
             scale=scale,
             ctf=_read_relion_ctf(df, series, path, scale) if ctf else None,
+            cumulative_dose=_read_relion_dose(df),
         )
 
     @classmethod
@@ -755,6 +885,8 @@ class TiltSeries:
         levelled2tomo = data.get("levelled2tomo")
         local_shifts_2d = data.get("local_shifts_2d")
         ctf = data.get("ctf")
+        cumulative_dose = data.get("cumulative_dose")
+        acquisition_order = data.get("acquisition_order")
         return cls(
             tilt_angles=np.array(data["tilt_angles"], dtype=np.float64),
             tilt_axis_angle=np.array(data["tilt_axis_angle"], dtype=np.float64),
@@ -779,6 +911,8 @@ class TiltSeries:
             image_indices=image_indices,
             scale=data["scale"],
             ctf=TiltSeriesCTF.from_dict(ctf) if ctf is not None else None,
+            cumulative_dose=cumulative_dose,
+            acquisition_order=acquisition_order,
         )
 
     def dump_json(self) -> str:
@@ -812,6 +946,16 @@ class TiltSeries:
                 "image_indices": image_indices,
                 "scale": self.scale,
                 "ctf": self.ctf.to_dict() if self.ctf is not None else None,
+                "cumulative_dose": (
+                    self.cumulative_dose.tolist()
+                    if self.cumulative_dose is not None
+                    else None
+                ),
+                "acquisition_order": (
+                    self.acquisition_order.tolist()
+                    if self.acquisition_order is not None
+                    else None
+                ),
             }
         )
 
@@ -1256,6 +1400,73 @@ def _read_relion_ctf(
     return _ctf_for_pixel_size(
         tilt_ctf, float(fitted) / _ANGSTROM_PER_NM, scale, source=f"RELION in {path}"
     )
+
+
+def _read_relion_dose(df: pl.DataFrame) -> NDArray[np.float64] | None:
+    """Read the dose before each tilt, or None if not found."""
+    if "rlnMicrographPreExposure" not in df.columns:
+        return None
+    dose = df["rlnMicrographPreExposure"].to_numpy().astype(np.float64)
+    return dose if np.any(dose > 0) else None
+
+
+def _aretomo_image_indices(
+    path: Path, sec: NDArray[np.integer]
+) -> tuple[NDArray[np.intp], int | None]:
+    """Indices of the images in the raw stack and the number of the images in it.
+
+    ``sec`` of the .aln file is one of the followings, depending on the version.
+
+    - the image number in the raw stack from 1 (AreTomo3 >= 2.0.7)
+    - the image number in the raw stack from 0 (AreTomo2 and early AreTomo3)
+    - the position among the images that are not dark, from 0 (AreTomo3 1.0.10-2.0.6)
+
+    The dark images (``DarkFrame``) are not in ``sec``, but listed in the header with
+    their numbers in the raw stack, which start from the same number as ``sec``.
+    """
+    sec = np.asarray(sec, dtype=np.intp)
+    nimages, dark = _read_aretomo_header(path)
+    if np.isin(dark, sec).any():
+        # A dark image cannot be aligned, so `sec` is the position without them.
+        total = nimages if nimages is not None else len(sec) + len(dark)
+        kept = np.setdiff1d(np.arange(total), dark)
+        if sec.min() < 0 or sec.max() >= len(kept):
+            raise ValueError(
+                f"The image numbers (SEC) in {path} are not consistent with its header "
+                f"({total} images, {len(dark)} of which are dark)."
+            )
+        return kept[sec], nimages
+    numbers = np.concatenate([sec, dark])
+    if numbers.min() == 0:
+        return sec, nimages
+    if nimages is not None and numbers.max() != nimages:
+        warnings.warn(
+            f"It is unknown whether the image numbers (SEC) in {path} start from 0 or "
+            "1. They are assumed to start from 1. Check 'image_indices' of the tilt "
+            "series.",
+            UserWarning,
+            stacklevel=3,
+        )
+    return sec - 1, nimages
+
+
+def _read_aretomo_header(path: Path) -> tuple[int | None, NDArray[np.intp]]:
+    """Read the number of the raw images and the image numbers of the dark ones."""
+    nimages: int | None = None
+    dark: list[int] = []
+    if path.exists():
+        with open(path) as f:
+            for line in f:
+                if not line.startswith("#"):
+                    break
+                key, _, value = line[1:].partition("=")
+                if key.strip() == "RawSize":
+                    # 0 if the detection of the dark images is disabled in AreTomo2
+                    nimages = int(value.split()[2]) or None
+                elif key.strip() == "DarkFrame":
+                    # index after sorting by the tilt angles, image number, tilt angle
+                    dark.append(int(value.split()[1]))
+    return nimages, np.array(dark, dtype=np.intp)
 
 
 def _inverted_hand_message(source: str) -> str:

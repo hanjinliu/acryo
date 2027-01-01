@@ -1,6 +1,9 @@
 import dataclasses
 import json
 from pathlib import Path
+import sys
+import types
+import warnings
 
 import numpy as np
 from numpy.testing import assert_allclose
@@ -219,6 +222,14 @@ def test_broadcast_and_defaults():
         {"image_indices": [0, 1]},
         {"image_indices": [0.0, 1.0, 2.0]},
         {"scale": 0.0},
+        {"cumulative_dose": 3.0},
+        {"cumulative_dose": [0.0, 3.0]},
+        {"cumulative_dose": [0.0, 3.0, -1.0]},
+        {"cumulative_dose": [0.0, 3.0, np.nan]},
+        {"acquisition_order": [0, 1]},
+        {"acquisition_order": [0.0, 1.0, 2.0]},
+        {"acquisition_order": [0, 1, -1]},
+        {"acquisition_order": [0, 1, 1]},
     ],
 )
 def test_invalid_input(kwargs):
@@ -253,3 +264,59 @@ def test_from_aretomo_output(tmp_path, monkeypatch):
     assert_allclose(ts.tilt_axis_angle, df["rot"])
     # (y, x) shifts in pixels to nm
     assert_allclose(ts.sample_translations, df[["ty", "tx"]].to_numpy() * 0.2)
+
+
+_SEC_1_BASED = "1-based"  # AreTomo3 >= 2.0.7
+_SEC_0_BASED = "0-based"  # AreTomo2 and early AreTomo3
+_SEC_KEPT = "kept"  # AreTomo3 1.0.10-2.0.6
+
+
+@pytest.mark.parametrize("numbering", [_SEC_1_BASED, _SEC_0_BASED, _SEC_KEPT])
+@pytest.mark.parametrize(
+    "dark", [[], [0], [2], [6], [0, 1], [5, 6], [0, 3, 6]], ids=str
+)
+def test_aretomo_image_indices(tmp_path, monkeypatch, numbering, dark):
+    n = 7
+    kept = np.setdiff1d(np.arange(n), dark)
+    base = 1 if numbering == _SEC_1_BASED else 0
+    sec = np.arange(len(kept)) if numbering == _SEC_KEPT else kept + base
+    header = [f"# RawSize = 100 90 {n}", "# NumPatches = 0"]
+    header += [f"# DarkFrame =  {i:4d} {i + base:4d} {10.0 * i:8.2f}" for i in dark]
+    path = _mock_aretomo(tmp_path, monkeypatch, sec, header)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        ts = TiltSeries.from_aretomo_output(path, scale=0.2)
+    assert_allclose(ts.image_indices, kept)
+
+
+def test_aretomo_image_indices_without_raw_size(tmp_path, monkeypatch):
+    # RawSize is 0 if the detection of the dark images is disabled in AreTomo2
+    path = _mock_aretomo(tmp_path, monkeypatch, np.arange(4), ["# RawSize = 0 0 0"])
+    ts = TiltSeries.from_aretomo_output(path, scale=0.2)
+    assert_allclose(ts.image_indices, [0, 1, 2, 3])
+
+
+def test_aretomo_image_indices_inconsistent(tmp_path, monkeypatch):
+    # neither the first nor the last image is found
+    header = ["# RawSize = 100 90 6"]
+    path = _mock_aretomo(tmp_path, monkeypatch, np.arange(1, 5), header)
+    with pytest.warns(UserWarning, match="start from 0 or 1"):
+        ts = TiltSeries.from_aretomo_output(path, scale=0.2)
+    assert_allclose(ts.image_indices, [0, 1, 2, 3])
+    header.append("# DarkFrame =     2    2   -10.00")
+    path = _mock_aretomo(tmp_path, monkeypatch, np.arange(6), header)
+    with pytest.raises(ValueError, match="not consistent"):
+        TiltSeries.from_aretomo_output(path, scale=0.2)
+
+
+def _mock_aretomo(tmp_path, monkeypatch, sec, header) -> Path:
+    """Write the header of an .aln file and mock ``alnfile.read``."""
+    pd = pytest.importorskip("pandas")
+    df = pd.DataFrame({"sec": sec, "rot": 85.0, "tilt": 10.0 * np.arange(len(sec))})
+    df["tx"] = df["ty"] = 0.0
+    alnfile = types.SimpleNamespace(read=lambda path: df.copy())
+    monkeypatch.setitem(sys.modules, "alnfile", alnfile)
+    path = tmp_path / "TS_01.aln"
+    lines = ["# AreTomo Alignment / Priims bprmMn", *header]
+    path.write_text("\n".join([*lines, "# SEC     ROT"]) + "\n")
+    return path

@@ -443,6 +443,23 @@ again from the tilt series).
     )
     loader = BackProjectionLoader(tilt_series, molecules, preprocess=preprocessor)
 
+The cumulative electron dose before each tilt image (e⁻/Å²) is read as
+``tilt_series.cumulative_dose`` if available. It is ``rlnMicrographPreExposure`` in RELION.
+For IMOD and AreTomo, it is read from the .mdoc file of SerialEM, which is ``X.mrc.mdoc`` for
+the tilt images ``X.mrc``, or the first .mdoc file in the directory if not found. If the
+directory has the files of other tilt series, give the file explicitly as ``mdoc``. The
+order of the acquisition is also read as ``tilt_series.acquisition_order``. If the dose is
+not calibrated in SerialEM, the dose in the .mdoc file is 0 and ``cumulative_dose`` is ``None``. In this
+case, give the dose of each tilt image to :meth:`TiltSeries.with_dose_per_tilt`, which returns
+a copy with the dose accumulated in the order of the acquisition. The dose is not used by
+default, but can be used for dose weighting (see below).
+
+.. code-block:: python
+
+    tilt_series = TiltSeries.from_etomo_directory("path/to/etomo", scale=0.217)
+    tilt_series = tilt_series.with_dose_per_tilt(3.0)
+    tilt_series.cumulative_dose  # 0.0 for the first image, 3.0 for the second one, ...
+
 Any function ``filter(freq_y, freq_x, index)`` that returns the values multiplied to the
 Fourier transform of the ``index``-th tilt image (spatial frequencies in 1/nm) can be added
 by :meth:`TiltImagePreprocessor.with_filters`. A filter with the attribute
@@ -504,7 +521,8 @@ depend on the position are not supported here, and :meth:`refine_tilt_series`,
 
 .. code-block:: python
 
-    bfactors = ...  # B-factor (nm^2) of each tilt
+    # B-factor (nm^2) of each tilt, 4 Å^2 per 1 e⁻/Å^2
+    bfactors = 0.04 * loader.tilt_series.cumulative_dose
 
     def weight(freq_y, freq_x, index):
         return np.exp(-bfactors[index] * (freq_y**2 + freq_x**2) / 4)
