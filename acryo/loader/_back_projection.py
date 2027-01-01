@@ -121,14 +121,16 @@ class BackProjectionLoader(LoaderBase):
     preprocess : bool or TiltImagePreprocessor, default is True
         Preprocessing of the tilt images. If true, the tilt images are preprocessed by
         the default ``TiltImagePreprocessor()``. Give a ``TiltImagePreprocessor`` to
-        change the parameters or to add filters (see
-        ``TiltImagePreprocessor.with_filters``). If the tilt series has the CTF
-        parameters (``tilt_series.ctf``, which is read by ``TiltSeries.from_*`` by
+        change the parameters, to add filters (see
+        ``TiltImagePreprocessor.with_filters``) or to modify the raw images in real
+        space, such as erasing gold beads (see
+        ``TiltImagePreprocessor.with_real_space_processes``). If the tilt series has the
+        CTF parameters (``tilt_series.ctf``, which is read by ``TiltSeries.from_*`` by
         default), the CTF correction of each patch (``tilt_series.ctf_correction()``,
-        whose defocus gradient is of the standard handedness) is added to the
-        filters, unless the preprocessor already has a CTF correction
-        (``acryo.ctf.CTFCorrection`` or ``acryo.ctf.PatchCTFCorrection``). If false, the tilt
-        images are not preprocessed (and the CTF is not corrected).
+        whose defocus gradient is of the standard handedness) is added to the filters,
+        unless the preprocessor already has a CTF correction
+        (``acryo.ctf.CTFCorrection`` or ``acryo.ctf.PatchCTFCorrection``). If false, the
+        tilt images are not preprocessed (and the CTF is not corrected).
     batch_size : int, optional
         Number of subtomograms reconstructed in one dask task. Default is 1.
     tomo_hand : int, default is 1
@@ -1430,7 +1432,10 @@ class _TiltSeriesImages:
         def _process(t: int, image: NDArray[np.float32]) -> NDArray[np.float32]:
             if preprocessor is None:
                 return fourier_bin(image, binsize)
-            return preprocessor(image, index=t, scale=self.scale, binsize=binsize)
+            # the image was read for this task, so it can be overwritten
+            return preprocessor(
+                image, index=t, scale=self.scale, binsize=binsize, overwrite=True
+            )
 
         # Each tilt image is read and preprocessed in the tasks of a dask graph, which
         # run in parallel threads. The number of the threads is limited to save memory.

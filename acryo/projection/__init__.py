@@ -17,6 +17,7 @@ from acryo.projection._preprocess import (
     TiltImagePreprocessor,
     fourier_bin,
 )
+from acryo.projection._real_space import GoldEraser, TiltImageProcess
 from acryo.projection._reconstruct import DirectFourierReconstructor
 from acryo.projection._tilt_series import TiltSeries
 from acryo.projection._tomogram import reconstruct_tomogram
@@ -27,12 +28,14 @@ __all__ = [
     "CTFCorrection",
     "DirectFourierReconstructor",
     "FunctionShifts",
+    "GoldEraser",
     "LocalAlignment",
     "LocalShiftModel",
     "LocalShifts2D",
     "LocalSliceInsertion",
     "TiltImageFilter",
     "TiltImagePreprocessor",
+    "TiltImageProcess",
     "TiltSeries",
     "VolumeProjector",
     "centered_patches_rfft",
