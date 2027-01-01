@@ -294,6 +294,42 @@ binning factor of the tilt series.
     collection.add_loader(BackProjectionLoader(tilt_series_1, molecules_1))
     sub = collection.loaders[1]  # binsize is 0.68 / tilt_series_1.scale
 
+Real-space Processing of Tilt Images
+====================================
+
+:class:`BackProjectionLoader` preprocesses the tilt images before reconstruction. In
+addition to the filters in Fourier space (``with_filters``), the raw tilt images can be
+modified in real space by ``with_real_space_processes``. The processes are applied before
+binning, background subtraction and filtering.
+
+For example, :class:`GoldEraser` replaces gold beads at known positions with the
+background around them.
+
+.. code-block:: python
+
+    from acryo import BackProjectionLoader
+    from acryo.projection import GoldEraser, TiltImagePreprocessor
+
+    # (N, 3) array of the (z, y, x) positions (nm) from the center of the tomogram
+    eraser = GoldEraser.from_points(tilt_series, gold_positions, radius=6.0)
+    preprocessor = TiltImagePreprocessor().with_real_space_processes(eraser)
+    loader = BackProjectionLoader(tilt_series, molecules, preprocess=preprocessor)
+
+If the positions on each tilt image are available, use them directly as
+``GoldEraser(positions, radius=6.0, ring_width=3.0)``, where ``positions[i]`` is the (N, 2) array of the
+(y, x) positions (nm) from the center of the ``i``-th tilt image.
+
+Any function that takes a tilt image, the index of the tilt and the pixel size (nm), and
+returns a new image of the same shape can be used as a process.
+
+.. code-block:: python
+
+    def clip_outliers(image, index, scale):
+        mean, std = image.mean(), image.std()
+        return image.clip(mean - 5 * std, mean + 5 * std)
+
+    preprocessor = TiltImagePreprocessor().with_real_space_processes(clip_outliers, eraser)
+
 Mock Loader for Testing
 =======================
 

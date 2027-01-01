@@ -13,6 +13,12 @@ from scipy import fft as sfft
 
 from acryo._types import nm
 from acryo.ctf import CTFCorrection
+from acryo.projection._real_space import (
+    TiltImageProcess,
+    _apply_processes,
+    _get_inplace,
+    _select_process_tilts,
+)
 
 if TYPE_CHECKING:
     from typing_extensions import Self
@@ -98,12 +104,13 @@ def _is_position_dependent(filt: TiltImageFilter) -> bool:
 class TiltImagePreprocessor:
     """Preprocessing of tilt images, applied to each tilt image independently.
 
-    0. If the image is binned by ``real_space_binning`` or more, the image is first
-       binned in real space (averaged) by the largest integer that does not exceed the
-       binning factor and divides the image size. The rest of the binning, which may
-       be fractional, is done in Fourier space by the following steps. The resolution
-       near the Nyquist frequency of the binned image is slightly attenuated and
-       aliased, but the preprocessing is much faster.
+    0. The raw image is processed by ``real_space_processes`` one after another, such as
+       :class:`GoldEraser`. If the image is binned by ``real_space_binning`` or more,
+       the image is then binned in real space (averaged) by the largest integer that
+       does not exceed the binning factor and divides the image size. The rest of the
+       binning, which may be fractional, is done in Fourier space by the following
+       steps. The resolution near the Nyquist frequency of the binned image is
+       slightly attenuated and aliased, but the preprocessing is much faster.
     1. A linear background plane is subtracted (if ``subtract_background``).
     2. The image is split into ``patch_grid`` patches, which overlap with their
        neighbors by ``overlap`` pixels. Each patch is extended by ``padding`` pixels
@@ -150,6 +157,9 @@ class TiltImagePreprocessor:
     real_space_binning : int, optional, default is 4
         Binning factor from which the image is binned in real space first (see
         above). If None, the image is binned only in Fourier space.
+    real_space_processes : sequence of callable, optional
+        Real-space processes applied to the raw image in this order, before all the
+        other steps. See :class:`TiltImageProcess`.
 
     Examples
     --------
@@ -168,6 +178,7 @@ class TiltImagePreprocessor:
     patch_grid: tuple[int, int] = (3, 3)
     overlap: int = 64
     real_space_binning: int | None = 4
+    real_space_processes: tuple[TiltImageProcess, ...] = ()
 
     def __post_init__(self):
         if self.padding < 0:
@@ -185,6 +196,9 @@ class TiltImagePreprocessor:
             )
         object.__setattr__(self, "patch_grid", (int(grid[0]), int(grid[1])))
         object.__setattr__(self, "filters", tuple(self.filters))
+        object.__setattr__(
+            self, "real_space_processes", tuple(self.real_space_processes)
+        )
         if self.real_space_binning is not None and self.real_space_binning < 2:
             raise ValueError(
                 "'real_space_binning' must be None or >= 2, got "
@@ -198,6 +212,14 @@ class TiltImagePreprocessor:
     def with_filters(self, *filters: TiltImageFilter) -> Self:
         """Return a new preprocessor with additional Fourier filters."""
         return self.replace(filters=self.filters + filters)
+
+    def with_real_space_processes(self, *processes: TiltImageProcess) -> Self:
+        """Return a new preprocessor with additional real-space processes.
+
+        The processes are applied to the raw image after the existing ones. See
+        :class:`TiltImageProcess`.
+        """
+        return self.replace(real_space_processes=self.real_space_processes + processes)
 
     def with_ctf(
         self,
@@ -232,10 +254,10 @@ class TiltImagePreprocessor:
     def select_tilts(self, indices: ArrayLike) -> Self:
         """Return the preprocessor of the selected tilts.
 
-        The ``filters`` are converted so that each tilt of the selection is filtered
-        as before, such as by the CTF model of the tilt. A filter that has the
-        ``select_tilts`` method is converted by it, and the others are called with the
-        indices of the tilts before the selection.
+        The ``filters`` and ``real_space_processes`` are converted so that each tilt of
+        the selection is preprocessed as before, such as by the CTF model of the tilt.
+        Those that have the ``select_tilts`` method are converted by it, and the others
+        are called with the indices of the tilts before the selection.
 
         Parameters
         ----------
@@ -244,7 +266,11 @@ class TiltImagePreprocessor:
         """
         idx = np.asarray(indices, dtype=np.intp)
         return self.replace(
-            filters=tuple(_select_filter_tilts(filt, idx) for filt in self.filters)
+            filters=tuple(_select_filter_tilts(filt, idx) for filt in self.filters),
+            real_space_processes=tuple(
+                _select_process_tilts(process, idx)
+                for process in self.real_space_processes
+            ),
         )
 
     def __call__(
@@ -253,6 +279,7 @@ class TiltImagePreprocessor:
         index: int = 0,
         scale: nm = 1.0,
         binsize: int = 1,
+        overwrite: bool = False,
     ) -> NDArray[np.float32]:
         """Preprocess a tilt image.
 
@@ -261,15 +288,20 @@ class TiltImagePreprocessor:
         image : (H, W) array
             The tilt image.
         index : int, default is 0
-            Index of the tilt in the tilt series, which is passed to ``filters``.
+            Index of the tilt in the tilt series, which is passed to ``filters``
+            and ``real_space_processes``.
         scale : float, default is 1.0
-            Pixel size of the image in nm, which is used by ``filters``.
+            Pixel size of the image in nm, which is used by ``filters`` and
+            ``real_space_processes``.
         binsize : int, default is 1
             If larger than 1, the preprocessed image is binned by Fourier cropping of
             each patch (after binning in real space if ``binsize`` is
             ``real_space_binning`` or more). The image is cropped around the center
             in the same way as :func:`fourier_bin`, and the binned image is
             normalized by its own statistics.
+        overwrite : bool, default is False
+            Whether ``image`` can be overwritten by ``real_space_processes``, which
+            avoids copying the image.
         """
         image = np.asarray(image, dtype=np.float32)
         if image.ndim != 2:
@@ -278,6 +310,13 @@ class TiltImagePreprocessor:
             raise ValueError(f"'binsize' must be a positive integer, got {binsize!r}.")
         binsize = int(binsize)
         image_shape = image.shape
+        image = _apply_processes(
+            self.real_space_processes,
+            image,
+            index,
+            scale,
+            overwrite=overwrite and image.flags.writeable,
+        )
         prebin = _real_space_binsize(image_shape, binsize, self.real_space_binning)
         if prebin > 1:
             image = _bin_real_space(image, prebin)
@@ -341,8 +380,13 @@ class TiltImagePreprocessor:
             _axis_layout(size, 1, n, self.overlap, self.padding).fft_size
             for size, n in zip(image_shape, self.patch_grid)
         ]
-        # the output, and the patch with its Fourier transform and filters
-        return image_shape[0] * image_shape[1] * 4 + sizes[0] * sizes[1] * 4 * 5
+        # the output, and the image returned by the real-space processes
+        nimages = 1
+        if any(_get_inplace(process) is None for process in self.real_space_processes):
+            nimages += 1
+        # the patch with its Fourier transform and filters
+        patch_bytes = sizes[0] * sizes[1] * 4 * 5
+        return image_shape[0] * image_shape[1] * 4 * nimages + patch_bytes
 
 
 def fourier_bin(image: NDArray[np.floating], binsize: int) -> NDArray[np.float32]:
