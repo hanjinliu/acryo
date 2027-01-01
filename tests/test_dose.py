@@ -92,10 +92,7 @@ def test_select_and_json():
 
 
 def test_with_dose_per_tilt():
-    ts = TiltSeries(ANGLES, 85.0, cumulative_dose=ORDER * DOSE)
-    with pytest.raises(ValueError, match="acquisition order"):
-        ts.with_dose_per_tilt(3.0)
-    ts = ts.replace(acquisition_order=ORDER)
+    ts = TiltSeries(ANGLES, 85.0, cumulative_dose=ORDER * DOSE, acquisition_order=ORDER)
     out = ts.with_dose_per_tilt(3.0)
     assert_allclose(out.cumulative_dose, ORDER * 3.0)
     assert_allclose(ts.cumulative_dose, ORDER * DOSE)  # not changed
@@ -105,6 +102,40 @@ def test_with_dose_per_tilt():
     for dose in [0.0, -1.0, np.nan, np.inf]:
         with pytest.raises(ValueError, match="positive"):
             ts.with_dose_per_tilt(dose)
+
+
+def test_acquisition_order_from_dose():
+    ts = TiltSeries(ANGLES, 85.0, cumulative_dose=ORDER * DOSE + 1.0)
+    assert_allclose(ts.acquisition_order, ORDER)
+    assert ts.acquisition_order.dtype == np.intp
+    assert not ts.acquisition_order.flags.writeable
+    # the order is that in the original tilt series
+    selected = ts.select_tilts([0, 1])
+    assert_allclose(selected.acquisition_order, ORDER[[0, 1]])
+    out = TiltSeries.from_json(selected.dump_json())
+    assert_allclose(out.acquisition_order, ORDER[[0, 1]])
+    # the given order is prior to the dose
+    ts = TiltSeries(
+        ANGLES, 85.0, cumulative_dose=ORDER * DOSE, acquisition_order=ORDER * 2
+    )
+    assert_allclose(ts.acquisition_order, ORDER * 2)
+
+
+def test_with_dose_per_tilt_order():
+    ts = TiltSeries(ANGLES, 85.0)
+    with pytest.raises(ValueError, match="acquisition order"):
+        ts.with_dose_per_tilt(3.0)
+    # the order is determined from the cumulative dose if unknown
+    out = ts.replace(cumulative_dose=ORDER * DOSE + 1.0).with_dose_per_tilt(3.0)
+    assert_allclose(out.cumulative_dose, ORDER * 3.0)
+    # the given order is prior to that of the tilt series
+    order = ORDER[::-1].tolist()
+    for ts0 in [ts, ts.replace(cumulative_dose=ORDER * DOSE, acquisition_order=ORDER)]:
+        out = ts0.with_dose_per_tilt(3.0, acquisition_order=order)
+        assert_allclose(out.cumulative_dose, ORDER[::-1] * 3.0)
+        assert_allclose(out.acquisition_order, order)
+    with pytest.raises(ValueError, match="integers"):
+        ts.with_dose_per_tilt(3.0, acquisition_order=ORDER * 1.0)
 
 
 @pytest.mark.parametrize("year", ["24", "2024"])
@@ -124,7 +155,7 @@ def test_etomo_prior_dose(tmp_path, monkeypatch):
     _write_mdoc(tmp_path / "TS_01.mdoc", prior=True, datetime=False)
     ts = _read_etomo(tmp_path, monkeypatch)
     assert_allclose(ts.cumulative_dose, ORDER * 4.0)
-    assert ts.acquisition_order is None
+    assert_allclose(ts.acquisition_order, ORDER)  # determined from the dose
 
 
 @pytest.mark.parametrize("mdoc", [None, "TS_01.st.mdoc"])

@@ -185,6 +185,10 @@ class TiltSeries:
                     "'acquisition_order' must be unique non-negative integers."
                 )
             _set(self, "acquisition_order", _readonly(order.astype(np.intp)))
+        elif self.cumulative_dose is not None:
+            # [40, 10, 0, 20, 30] -> argsort x2 -> [4, 1, 0, 2, 3]
+            order = np.argsort(np.argsort(self.cumulative_dose))
+            _set(self, "acquisition_order", _readonly(order.astype(np.intp)))
 
     def __repr__(self) -> str:
         angles = self.tilt_angles
@@ -235,15 +239,15 @@ class TiltSeries:
         """
         if not (np.isfinite(dose_per_tilt) and dose_per_tilt > 0):
             raise ValueError(f"'dose_per_tilt' must be positive, got {dose_per_tilt}.")
-        if acquisition_order is not None:
+        if acquisition_order is None:
+            if self.acquisition_order is not None:
+                acquisition_order = self.acquisition_order
+            else:
+                raise ValueError("Cannot determine acquisition order.")
+        else:
+            acquisition_order = np.asarray(acquisition_order)
             self = self.replace(acquisition_order=acquisition_order)
-        if self.acquisition_order is None:
-            raise ValueError(
-                "The acquisition order of the tilt series is unknown. Read the tilt "
-                "series with the .mdoc file ('mdoc'), or set it by "
-                "replace(acquisition_order=...)."
-            )
-        return self.replace(cumulative_dose=self.acquisition_order * dose_per_tilt)
+        return self.replace(cumulative_dose=acquisition_order * dose_per_tilt)
 
     def select_tilts(self, indices: ArrayLike) -> Self:
         """Return the tilt series of the selected tilts.
